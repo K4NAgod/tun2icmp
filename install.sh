@@ -10,7 +10,11 @@
 set -u
 REPO=https://github.com/K4NAgod/tun2icmp
 BRANCH=main
-RUSTUP=https://static.rust-lang.org/rustup/dist
+RUST_OFFICIAL=https://static.rust-lang.org
+# For mainland China, by the University of Science and Technology of China. Cargo
+# checks what it downloads against the hashes in Cargo.lock.
+RUST_MIRROR=https://mirrors.ustc.edu.cn/rust-static
+CRATES_MIRROR=https://mirrors.ustc.edu.cn/crates.io-index/
 PROGRAM=/usr/local/bin/tun2icmp
 MANAGER=/usr/local/bin/tun2icmp-ctl
 DIR=/etc/tun2icmp
@@ -107,15 +111,43 @@ install_for_build() { # Debian packages
   ADDED+=" $(comm -13 "$WORK/before" "$WORK/after" | xargs)"
 }
 
+download() { # address, file, more arguments for curl; gives up on dead connections
+  curl -fL --retry 3 --connect-timeout 15 --speed-limit 1000 --speed-time 30 -o "$2" "${@:3}" "$1"
+}
+
 fetch() {
   WORK=$(mktemp -d "$BUILDS.XXXXXX") || die "无法创建临时目录"
   command -v curl >/dev/null || install_for_build curl ca-certificates
   say "从 $REPO 下载源码……"
-  curl -fsSL --retry 3 -o "$WORK/source.tar.gz" "$REPO/archive/refs/heads/$BRANCH.tar.gz" || die "源码下载失败"
+  download "$REPO/archive/refs/heads/$BRANCH.tar.gz" "$WORK/source.tar.gz" -sS || die "源码下载失败"
   # Git writes the commit into the archives it makes.
   COMMIT=$(gzip -dc "$WORK/source.tar.gz" 2>/dev/null | head -c 1024 | grep -ao 'comment=[0-9a-f]\{40\}')
   COMMIT=${COMMIT#comment=}
   mkdir "$WORK/source" && tar -xzf "$WORK/source.tar.gz" -C "$WORK/source" --strip-components=1 || die "源码包损坏"
+}
+
+# Sets where rustup and cargo download from.
+choose_source() {
+  local choice default=1
+  export RUSTUP_HOME=$WORK/rustup CARGO_HOME=$WORK/cargo RUSTUP_DIST_SERVER=$RUST_OFFICIAL
+  say "正在测试下载速度……"
+  # Two megabytes in five seconds, or some 200 MB would take too long.
+  curl -fs -r 0-2097151 -m 5 -o /dev/null "$RUST_OFFICIAL/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init" || default=2
+  say "Rust 编译器和依赖包从哪里下载？"
+  say "  1) 官方源"
+  say "  2) 中国大陆镜像（中国科学技术大学）"
+  [ $default = 2 ] && say "这台机器连接官方源很慢，建议选 2"
+  while ask choice "请选择" $default; [[ $choice != [12] ]]; do :; done
+  if [ "$choice" = 2 ]; then
+    RUSTUP_DIST_SERVER=$RUST_MIRROR
+    mkdir "$CARGO_HOME"
+    cat >"$CARGO_HOME/config.toml" <<CARGO
+[source.crates-io]
+replace-with = "mirror"
+[source.mirror]
+registry = "sparse+$CRATES_MIRROR"
+CARGO
+  fi
 }
 
 can_compile() { gcc -x c -include stdio.h -o "$WORK/test" - <<<'int main() { return 0; }' 2>/dev/null; }
@@ -124,6 +156,7 @@ compile() {
   local memory jobs rust start=$SECONDS
   local free; free=$(df -Pm "$WORK" | awk 'NR == 2 { print $4 }')
   ((free >= MIN_DISK)) || die "编译需要约 $MIN_DISK MB 磁盘空间，$WORK 所在的分区只剩 $free MB"
+  choose_source
   can_compile || install_for_build gcc libc6-dev
   can_compile || die "gcc 不能正常工作"
 
@@ -142,18 +175,17 @@ compile() {
   ((jobs < 1)) && jobs=1
 
   rust=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$WORK/source/Cargo.toml")
-  say "下载 Rust $rust 编译器……"
-  export RUSTUP_HOME=$WORK/rustup CARGO_HOME=$WORK/cargo
+  say "下载 Rust $rust 编译器，约 200 MB……"
+  # Without the first toolchain rustup-init has nothing to say, and rustup itself
+  # shows its progress.
+  { download "$RUSTUP_DIST_SERVER/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init" "$WORK/rustup-init" --progress-bar &&
+    chmod +x "$WORK/rustup-init" &&
+    RUSTUP_INIT_SKIP_PATH_CHECK=yes "$WORK/rustup-init" -y -q --no-modify-path --default-toolchain none >/dev/null &&
+    "$CARGO_HOME/bin/rustup" toolchain install "$rust" --profile minimal --no-self-update; } || die "Rust 编译器安装失败"
   # With all downloads in one connection, large ones time out on some networks.
   export CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10
-  if ! { curl -fsSL --retry 3 -o "$WORK/rustup-init" "$RUSTUP/$(uname -m)-unknown-linux-gnu/rustup-init" &&
-    chmod +x "$WORK/rustup-init" && RUSTUP_INIT_SKIP_PATH_CHECK=yes \
-    "$WORK/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain "$rust"; } >"$WORK/rustup.log" 2>&1; then
-    tail -5 "$WORK/rustup.log"
-    die "Rust 编译器安装失败"
-  fi
   say "开始编译，配置低的机器需要多等一会儿……"
-  TMPDIR=$WORK CARGO_TARGET_DIR=$WORK/target "$CARGO_HOME/bin/cargo" build --release --locked --jobs $jobs \
+  TMPDIR=$WORK CARGO_TARGET_DIR=$WORK/target "$CARGO_HOME/bin/cargo" "+$rust" build --release --locked --jobs $jobs \
     --manifest-path "$WORK/source/Cargo.toml" || die "编译失败"
   "$WORK/target/release/tun2icmp" genkey >/dev/null || die "编译出的程序无法运行"
   ok "编译完成，用时 $(((SECONDS - start) / 60)) 分 $(((SECONDS - start) % 60)) 秒"
