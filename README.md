@@ -6,7 +6,7 @@
 - 客户端只发 Echo Request，服务端只发 Echo Reply，因此能像普通 ping 一样穿过 NAT。
 - 目前只支持 Linux，外层只支持 IPv4。
 
-## 使用
+## 编译
 
 编译出静态链接的 Linux 程序，Windows 上也能交叉编译。需要 Rust 1.95、[zig](https://ziglang.org) 和 `cargo install cargo-zigbuild`：
 
@@ -16,6 +16,24 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
 
 产物是 `target/x86_64-unknown-linux-musl/release/tun2icmp`。
+
+## 安装
+
+`install.sh` 用问答的方式把 tun2icmp 装成开机自启的 systemd 服务。把它和编译好的程序放到机器的同一个目录，用 root 运行：
+
+```sh
+scp target/x86_64-unknown-linux-musl/release/tun2icmp install.sh root@<机器>:
+ssh -t root@<机器> bash install.sh
+```
+
+1. 在服务端选“安装服务端”。脚本会生成密钥、打开 IP 转发和 NAT，最后显示一行**连接码**。
+2. 在客户端选“安装客户端”，粘贴连接码，再选择全部流量走隧道，还是只访问服务端。
+
+连接码里有客户端的私钥，请像密码一样保管。以后要增加客户端，在服务端再次运行脚本，选“添加客户端”。查看状态和卸载也在同一个菜单里。
+
+服务端需要 `nft`。云服务器还要在安全组里放行入站 ICMP。配置保存在 `/etc/tun2icmp/tun2icmp.conf`，修改后执行 `systemctl restart tun2icmp`，日志用 `journalctl -u tun2icmp` 查看。
+
+## 手动配置
 
 两端各生成一对密钥：
 
@@ -96,7 +114,25 @@ nft 'table ip t2i { chain post { type nat hook postrouting priority srcnat; ip s
 - ICMP 用 `recvmmsg` / `sendmmsg` 收发，每批最多 128 个包。
 - 接收方向原地解密，合并小包时不复制数据。
 
-下面是在一台单核虚拟机（Xeon Gold 6258R）上用 `lab.sh speed` 测的，两端、NAT 和 iperf3 共用这一个核，单位 Mbit/s：
+#### 公网实测
+
+两台单核 Debian 13 虚拟机，位于不同机房，往返延迟 56 ms，中间没有 NAT。单位 Mbit/s，下行 / 上行：
+
+| 测试 | 直连 | 隧道 |
+|---|---|---|
+| TCP 单流 | 449 / 441 | 373 / 364 |
+| TCP 4 流 | 1705 / 1704 | 510 / 411 |
+| TCP 4 流，严格模式 | – | 192 / 370 |
+| 同上，`MaxWindow = 2048` | – | 323 / 383 |
+
+- 隧道增加的延迟约 0.3 ms。上行跑满时，ping 从 56 ms 升到 70–80 ms。
+- 在隧道里以固定速率发 UDP，100 Mbit/s 以内没有丢包，300 Mbit/s 时最多丢 0.1%。
+- 这条线路没有单独限制 ICMP。上限来自虚拟机网络，每秒约 4–5 万个包，直连 UDP 也停在这里。
+- 每项只测了几秒，最长的一次是 25 秒。家用宽带没有测过，那里的路由器和运营商可能限制得更严。
+
+#### 程序本身的上限
+
+两端、NAT 和 iperf3 都在同一台单核虚拟机（Xeon Gold 6258R）里，用 `lab.sh speed` 测试，不经过真实网络。单位 Mbit/s：
 
 | 场景 | 下行 / 上行 |
 |---|---|
@@ -119,7 +155,7 @@ TUN2ICMP=./tun2icmp bash test/lab.sh func a strict 40 1   # 严格 NAT，RTT 40 
 ## 已知限制
 
 - 隧道头没有认证。能伪造源地址并猜中 16 位 id 的人可以干扰严格模式的下行，但不能解密或注入数据。
-- 没有拥塞控制和前向纠错，丢包交给内层协议处理。
+- 没有拥塞控制和前向纠错，丢包交给内层协议处理。线路如果按包数限制 ICMP，隧道里的 TCP 会明显降速。
 - 每个对端的加密只用一个核，因为 gotatun-noise 不支持并行。
 - 严格防火墙的状态表如果被撑满，下行会停顿几秒，直到失效的额度过期。
 
