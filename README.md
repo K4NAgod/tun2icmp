@@ -6,32 +6,55 @@
 - 客户端只发 Echo Request，服务端只发 Echo Reply，因此能像普通 ping 一样穿过 NAT。
 - 目前只支持 Linux，外层只支持 IPv4。
 
-## 编译
+## 安装
 
-编译出静态链接的 Linux 程序，Windows 上也能交叉编译。需要 Rust 1.95、[zig](https://ziglang.org) 和 `cargo install cargo-zigbuild`：
+在每台机器上用 root 运行：
+
+```sh
+curl -fsSL -o install.sh https://raw.githubusercontent.com/K4NAgod/tun2icmp/main/install.sh
+bash install.sh
+```
+
+脚本依次完成这些步骤：
+
+1. 从本仓库下载源码，在机器上编译。缺少的编译工具会临时安装。
+2. 删除源码、Rust 编译器和临时安装的软件包，只留下编译好的程序。
+3. 用问答的方式配置服务端或客户端，并设成开机自启的 systemd 服务。
+
+先装服务端，最后会显示一行**连接码**；再装客户端，把连接码粘贴进去。连接码里有客户端的私钥，请像密码一样保管。
+
+编译需要约 2 GB 磁盘空间。可用内存不足 1.5 GB 时，脚本会临时增加 2 GB 交换空间，也要占用磁盘。自动安装编译工具只支持 Debian、Ubuntu 等使用 apt 的系统，其他系统请先装好 `gcc`、libc 头文件和 `curl`。
+
+服务端需要 `nft`，脚本可以代为安装，安装后会保留。云服务器还要在安全组里放行入站 ICMP。
+
+### 更新、管理和卸载
+
+安装后用 `tun2icmp-ctl` 打开菜单，也可以直接执行：
+
+| 命令 | 作用 |
+|---|---|
+| `tun2icmp-ctl status` | 查看服务状态和客户端列表 |
+| `tun2icmp-ctl add` | 在服务端添加客户端，生成新的连接码 |
+| `tun2icmp-ctl update` | 有新提交时重新下载、编译并替换，配置不变；新版本无法启动时自动退回旧版本 |
+| `tun2icmp-ctl config` | 重新配置，旧配置会备份 |
+| `tun2icmp-ctl uninstall` | 卸载程序、服务、NAT 规则、配置和密钥，可以选择保留配置 |
+
+配置保存在 `/etc/tun2icmp/tun2icmp.conf`，手动修改后执行 `systemctl restart tun2icmp`。日志用 `journalctl -u tun2icmp` 查看。
+
+### 使用自己编译的程序
+
+内存或磁盘太小的机器可以跳过编译。在别的电脑上编译出静态链接的 Linux 程序，Windows 上也行。需要 Rust 1.95、[zig](https://ziglang.org) 和 `cargo install cargo-zigbuild`：
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
 
-产物是 `target/x86_64-unknown-linux-musl/release/tun2icmp`。
-
-## 安装
-
-`install.sh` 用问答的方式把 tun2icmp 装成开机自启的 systemd 服务。把它和编译好的程序放到机器的同一个目录，用 root 运行：
+把 `target/x86_64-unknown-linux-musl/release/tun2icmp` 拷到目标机器，再运行：
 
 ```sh
-scp target/x86_64-unknown-linux-musl/release/tun2icmp install.sh root@<机器>:
-ssh -t root@<机器> bash install.sh
+TUN2ICMP=./tun2icmp bash install.sh install
 ```
-
-1. 在服务端选“安装服务端”。脚本会生成密钥、打开 IP 转发和 NAT，最后显示一行**连接码**。
-2. 在客户端选“安装客户端”，粘贴连接码，再选择全部流量走隧道，还是只访问服务端。
-
-连接码里有客户端的私钥，请像密码一样保管。以后要增加客户端，在服务端再次运行脚本，选“添加客户端”。查看状态和卸载也在同一个菜单里。
-
-服务端需要 `nft`。云服务器还要在安全组里放行入站 ICMP。配置保存在 `/etc/tun2icmp/tun2icmp.conf`，修改后执行 `systemctl restart tun2icmp`，日志用 `journalctl -u tun2icmp` 查看。
 
 ## 手动配置
 
