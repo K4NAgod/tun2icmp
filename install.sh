@@ -25,6 +25,7 @@ UNIT=/etc/systemd/system/tun2icmp.service
 SYSCTL=/etc/sysctl.d/90-tun2icmp.conf
 IGNORE_ALL=/proc/sys/net/ipv4/icmp_echo_ignore_all
 FORWARD=/proc/sys/net/ipv4/ip_forward
+IPV6=/proc/sys/net/ipv6
 BUILDS=/var/tmp/tun2icmp-build # on disk, as /tmp is often in memory
 MIN_DISK=1800   # MB, building takes 1300
 MIN_MEMORY=1500 # MB, including swap; building takes up to 900
@@ -54,6 +55,15 @@ is_ipv4() {
 }
 
 is_private() { [[ $1 =~ ^(10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; }
+
+has_ipv6() { [ "$(cat "$IPV6/conf/default/disable_ipv6" 2>/dev/null)" = 0 ]; }
+
+# The address this machine uses on the internet, if any.
+own_address() { # 4|6
+  local to=1.1.1.1
+  [ "$1" = 6 ] && to=2606:4700:4700::1111
+  ip "-$1" route get $to 2>/dev/null | sed -n 's/.* src \([0-9a-f.:]*\).*/\1/p'
+}
 
 setting() { sed -n "s/^$1 *= *//p" "$CONF" | head -1; }
 
@@ -260,7 +270,7 @@ configure() {
     cp "$CONF" "$CONF.$(date +%Y%m%d-%H%M%S).bak"
   fi
   say "这台机器用作："
-  say "  1) 服务端，有公网 IPv4 地址"
+  say "  1) 服务端，有公网 IPv4 或 IPv6 地址"
   say "  2) 客户端"
   while ask role "请选择"; [[ $role != [12] ]]; do :; done
   systemctl stop tun2icmp 2>/dev/null
@@ -269,13 +279,17 @@ configure() {
 }
 
 write_unit() { # server|client
-  local extra=
+  local extra='' file
   if [ "$1" = server ]; then
     extra="ExecStartPre=$(command -v nft) -f $NAT
 ExecStopPost=-$(command -v nft) delete table ip tun2icmp"
-    # The program restores this itself, unless it crashes.
-    [ "$(cat "$IGNORE_ALL")" = 0 ] && extra+="
-ExecStopPost=-/bin/sh -c 'echo 0 >$IGNORE_ALL'"
+    offers_ipv6 && extra+="
+ExecStopPost=-$(command -v nft) delete table ip6 tun2icmp"
+    # The program restores these itself, unless it crashes.
+    for file in "$IGNORE_ALL" "$IPV6/icmp/echo_ignore_all"; do
+      [ "$(cat "$file" 2>/dev/null)" = 0 ] && extra+="
+ExecStopPost=-/bin/sh -c 'echo 0 >$file'"
+    done
   fi
   cat >"$UNIT" <<UNIT
 [Unit]
@@ -309,19 +323,25 @@ start() {
   die "服务没有启动成功，原因见上面的日志"
 }
 
+# Whether this server passes IPv6 on to the internet.
+offers_ipv6() { grep -q '^table ip6' "$NAT"; }
+
 configure_server() {
-  local address guess net existing
+  local address guess guess6 net net6='' existing
   if ! command -v nft >/dev/null; then
     command -v apt-get >/dev/null && yes "服务端需要 nftables，现在安装吗？" y &&
       apt install nftables >/dev/null
     command -v nft >/dev/null || die "请先安装 nftables，再运行一次本脚本"
   fi
-  guess=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-  if [ -n "$guess" ] && is_private "$guess"; then
-    warn "本机网卡上是内网地址 $guess，请填写客户端能访问到的公网地址"
-    guess=
+  guess=$(own_address 4) guess6=$(own_address 6)
+  [[ $guess6 == f[cde]* ]] && guess6= # not a public address
+  if [ -z "$guess" ] || is_private "$guess"; then
+    [ -n "$guess" ] && warn "本机网卡上的 IPv4 是内网地址 $guess，请填写客户端能访问到的公网地址"
+    guess=$guess6
+  elif [ -n "$guess6" ]; then
+    say "这台机器也有 IPv6 地址 $guess6，客户端连哪个都可以。"
   fi
-  while ask address "服务端的公网 IPv4 或域名" "$guess"; [[ ! $address =~ ^[A-Za-z0-9.-]+$ ]]; do warn "格式不对"; done
+  while ask address "服务端的公网 IP 或域名" "$guess"; [[ ! $address =~ ^[A-Za-z0-9.:-]+$ ]]; do warn "格式不对"; done
   while :; do
     ask net "隧道网段（/24）" 10.9.0.0
     net=${net%/24}
@@ -331,12 +351,14 @@ configure_server() {
     warn "这个网段已被占用：$existing"
   done
   net=${net%.0}
+  # A random private network, as RFC 4193 asks for.
+  has_ipv6 && net6=fd$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n' | sed 's/^\(..\)\(....\)/\1:\2:/')
 
   cat >"$CONF" <<CONF
 # Server: $address
 [Interface]
 PrivateKey = $("$PROGRAM" genkey)
-Address = $net.1/24
+Address = $net.1/24${net6:+, $net6::1/64}
 CONF
   cat >"$NAT" <<NFT
 table ip tun2icmp
@@ -348,25 +370,54 @@ table ip tun2icmp {
   }
 }
 NFT
-  if [ "$(cat "$FORWARD")" = 0 ]; then
-    say "net.ipv4.ip_forward = 1" >"$SYSCTL"
-    chmod 644 "$SYSCTL"
-    sysctl -q -p "$SYSCTL" || warn "无法打开 IP 转发，客户端将不能经服务端上网"
+  if [ -n "$net6" ] && [ -n "$guess6" ]; then
+    cat >>"$NAT" <<NFT
+table ip6 tun2icmp
+delete table ip6 tun2icmp
+table ip6 tun2icmp {
+  chain post {
+    type nat hook postrouting priority srcnat;
+    ip6 saddr $net6::/64 oifname != "t2i0" masquerade
+  }
+}
+NFT
   fi
+  enable_forwarding
   write_unit server
   new_client
   ok "服务端已启动，并会开机自动运行"
   if nft list ruleset 2>/dev/null | grep -q 'hook forward .*policy drop'; then
     warn "本机防火墙默认丢弃转发流量（常见于 Docker 或 ufw），需要另外放行网卡 t2i0，客户端才能上网"
   fi
-  say "请确认云服务商的安全组允许入站 ICMP。"
+  offers_ipv6 || say "服务端没有可用的公网 IPv6，客户端只能通过隧道访问 IPv4 网站。"
+  say "请确认云服务商的安全组允许入站 ICMP，用 IPv6 连接时是 ICMPv6。"
 }
+
+enable_forwarding() {
+  local dev
+  [ "$(cat "$FORWARD")" = 0 ] && say "net.ipv4.ip_forward = 1" >>"$SYSCTL"
+  if offers_ipv6 && [ "$(cat "$IPV6/conf/all/forwarding")" = 0 ]; then
+    # Forwarding stops the kernel from listening to other routers, from which this
+    # machine may have its address and its default route. 2 makes it listen anyway.
+    for dev in $(ip -6 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u); do
+      [ "$(cat "$IPV6/conf/$dev/accept_ra")" = 1 ] && say "net/ipv6/conf/$dev/accept_ra = 2" >>"$SYSCTL"
+    done
+    say "net.ipv6.conf.all.forwarding = 1" >>"$SYSCTL"
+  fi
+  [ -f "$SYSCTL" ] || return 0
+  chmod 644 "$SYSCTL"
+  sysctl -q -p "$SYSCTL" || warn "无法打开 IP 转发，客户端将不能经服务端上网"
+}
+
+# In a connection code: the server can reach the internet over IPv6.
+IPV6_NOTE="# IPv6"
 
 # Adds a client to the server's configuration and shows its connection code.
 new_client() {
-  local name server net n key code
+  local name server net net6 n key code
   server=$(sed -n 's/^# Server: //p' "$CONF")
   net=$(setting Address); net=${net%.*}
+  net6=$(setting Address | sed -n 's/.*, \(.*\)::1\/64$/\1/p')
   for n in $(seq 2 254); do grep -q "^AllowedIPs = $net\.$n/32" "$CONF" || break; done
   grep -q "^AllowedIPs = $net\.$n/32" "$CONF" && die "网段里的地址已用完"
   ask name "给客户端起个名字" "client$((n - 1))"
@@ -377,18 +428,18 @@ new_client() {
 # Client: $name
 [Peer]
 PublicKey = $("$PROGRAM" pubkey <<<"$key")
-AllowedIPs = $net.$n/32
+AllowedIPs = $net.$n/32${net6:+, $net6::$n/128}
 CONF
   start
   code=$(base64 -w0 <<CONF
 [Interface]
 PrivateKey = $key
-Address = $net.$n/24
+Address = $net.$n/24${net6:+, $net6::$n/64}
 
 [Peer]
 PublicKey = $(setting PrivateKey | "$PROGRAM" pubkey)
 Endpoint = $server
-AllowedIPs = $net.0/24
+AllowedIPs = $net.0/24${net6:+, $net6::/64}$(offers_ipv6 && printf '\n%s' "$IPV6_NOTE")
 CONF
 )
   say
@@ -407,22 +458,29 @@ add_client() {
 }
 
 configure_client() {
-  local code text net choice default=1
+  local code text net choice default=1 all="0.0.0.0/0"
   while :; do
     ask code "粘贴服务端给出的连接码"
     text=$(base64 -d <<<"${code//[[:space:]]/}" 2>/dev/null | tr -d '\0')
     [[ $text == "[Interface]"*PrivateKey*Endpoint*AllowedIPs* ]] && break
     warn "连接码不完整或有误，请整行复制"
   done
+  # Without IPv6 on this machine the program could not set these addresses.
+  has_ipv6 || text=$(sed "s|, fd[0-9a-f:]*/[0-9]*||; /^$IPV6_NOTE/d" <<<"$text")
   say "哪些流量走隧道？"
-  say "  1) 全部 IPv4 流量，经服务端上网"
+  if grep -q "^$IPV6_NOTE" <<<"$text"; then
+    all="0.0.0.0/0, ::/0"
+    say "  1) 全部流量，包括 IPv6，经服务端上网"
+  else
+    say "  1) 全部 IPv4 流量，经服务端上网。服务端或本机没有 IPv6，如有 IPv6 流量则不走隧道"
+  fi
   say "  2) 只有隧道网段，用来访问服务端"
   if [ -n "${SSH_CONNECTION:-}" ]; then
     default=2
     warn "你正通过 SSH 操作这台机器。选 1 会改变回程路由，SSH 很可能断开并且连不回来"
   fi
   while ask choice "请选择" $default; [[ $choice != [12] ]]; do :; done
-  [ "$choice" = 1 ] && text=$(sed 's|^AllowedIPs = .*|AllowedIPs = 0.0.0.0/0|' <<<"$text")
+  [ "$choice" = 1 ] && text=$(sed "s|^AllowedIPs = [^,]*|AllowedIPs = $all|" <<<"$text")
   printf '%s\n' "$text" >"$CONF"
   rm -f "$NAT" "$SYSCTL" # in case this was a server before
   write_unit client
@@ -445,12 +503,12 @@ status() {
   ip -br addr show dev t2i0 2>/dev/null
   if is_server; then
     say "客户端："
-    awk '/^# Client: /{name=$3} /^AllowedIPs/{print "  " name, $3}' "$CONF"
+    awk '/^# Client: /{name=$3} /^AllowedIPs/{sub(/^AllowedIPs = /, ""); print "  " name, $0}' "$CONF"
   fi
 }
 
 uninstall() {
-  local keep=no leftover default=y
+  local keep=no leftover default=y changed dev
   [ -f "$UNIT" ] || [ -d "$DIR" ] || [ -f "$PROGRAM" ] || die "还没有安装"
   say "将停止服务，并删除程序、管理命令、开机自启、NAT 规则、配置和密钥。"
   yes "确定要卸载吗？" n || return 0
@@ -460,11 +518,18 @@ uninstall() {
   rm -f "$UNIT" "$PROGRAM" "$MANAGER" "$VERSION"
   systemctl daemon-reload
   systemctl reset-failed tun2icmp 2>/dev/null
-  command -v nft >/dev/null && nft delete table ip tun2icmp 2>/dev/null
+  command -v nft >/dev/null && { nft delete table ip tun2icmp; nft delete table ip6 tun2icmp; } 2>/dev/null
   if [ -f "$SYSCTL" ]; then
+    changed=$(cat "$SYSCTL")
     rm -f "$SYSCTL"
     ip -br link | grep -qE '^(docker|br-|virbr|cni|wg|lxc)' && default=n
-    yes "IP 转发是安装时打开的，现在关闭吗？如果 Docker、虚拟机等还要用，请选 n" $default && echo 0 >"$FORWARD"
+    yes "IP 转发是安装时打开的，现在关闭吗？如果 Docker、虚拟机等还要用，请选 n" $default && {
+      grep -q ip_forward <<<"$changed" && echo 0 >"$FORWARD"
+      grep -q ipv6.conf.all.forwarding <<<"$changed" && echo 0 >"$IPV6/conf/all/forwarding"
+      for dev in $(sed -n 's|^net/ipv6/conf/\(.*\)/accept_ra.*|\1|p' <<<"$changed"); do
+        echo 1 >"$IPV6/conf/$dev/accept_ra"
+      done
+    }
   fi
   [ $keep = yes ] || rm -rf "$DIR"
   # Left behind only if a build was killed.

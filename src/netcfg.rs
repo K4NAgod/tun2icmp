@@ -1,7 +1,8 @@
 //! Sets up addresses, routes and kernel settings for the tunnel.
 
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
@@ -60,12 +61,12 @@ fn split_defaults(prefixes: &[Prefix]) -> Vec<Prefix> {
 
 /// Keeps traffic to the server on its present path if one of the prefixes would
 /// otherwise pull it into the tunnel that it carries.
-pub fn pin_route(server: Ipv4Addr, prefixes: &[Prefix]) -> Result<Undo> {
-    if !prefixes.iter().any(|p| p.contains(server.into())) {
+pub fn pin_route(server: IpAddr, prefixes: &[Prefix]) -> Result<Undo> {
+    if !prefixes.iter().any(|p| p.contains(server)) {
         return Ok(Undo(None));
     }
     let current = ip(&["-o", "route", "get", &server.to_string()])?;
-    let mut route = vec![format!("{server}/32")];
+    let mut route = vec![server.to_string()];
     let words: Vec<_> = current.split_whitespace().collect();
     for pair in words.windows(2) {
         if matches!(pair[0], "via" | "dev") {
@@ -83,11 +84,17 @@ pub fn pin_route(server: Ipv4Addr, prefixes: &[Prefix]) -> Result<Undo> {
     }
 }
 
+/// The setting that stops the kernel from answering echo requests. For IPv6 it is
+/// missing in old kernels, and if IPv6 is disabled.
+pub fn kernel_ping_setting(v6: bool) -> &'static Path {
+    Path::new(if v6 { "/proc/sys/net/ipv6/icmp/echo_ignore_all" } else { "/proc/sys/net/ipv4/icmp_echo_ignore_all" })
+}
+
 /// Stops the kernel from answering echo requests. Its replies would bounce all
 /// upstream data back and use up the firewall's one reply.
-pub fn silence_kernel_ping() -> Result<Undo> {
-    const SETTING: &str = "/proc/sys/net/ipv4/icmp_echo_ignore_all";
-    let old = fs::read(SETTING).context(SETTING)?;
-    fs::write(SETTING, "1\n").context("cannot stop the kernel from answering pings")?;
-    Ok(Undo(Some(Box::new(move || drop(fs::write(SETTING, old))))))
+pub fn silence_kernel_ping(v6: bool) -> Result<Undo> {
+    let setting = kernel_ping_setting(v6);
+    let old = fs::read(setting).with_context(|| setting.display().to_string())?;
+    fs::write(setting, "1\n").context("cannot stop the kernel from answering pings")?;
+    Ok(Undo(Some(Box::new(move || drop(fs::write(setting, old))))))
 }

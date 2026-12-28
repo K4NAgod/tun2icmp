@@ -28,7 +28,7 @@ pub struct Peer {
     pub public_key: Key,
     pub preshared_key: Option<Key>,
     pub allowed_ips: Vec<Prefix>,
-    /// Host name or IPv4 address of the server.
+    /// Host name or address of the server.
     pub endpoint: Option<String>,
     /// Seconds, or 0 for never.
     pub keepalive: u16,

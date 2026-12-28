@@ -9,7 +9,8 @@
 
 - 用 Rust 编写。握手、加密和防重放由 [gotatun-noise](https://github.com/mullvad/gotatun)（WireGuard 协议库）完成，TUN 和 ICMP 收发是自己的实现。
 - 客户端只发 Echo Request，服务端只发 Echo Reply，因此能像普通 ping 一样穿过 NAT。
-- 目前只支持 Linux，外层只支持 IPv4。
+- 外层可以用 IPv4（ICMP）或 IPv6（ICMPv6），隧道里两种流量都能传。
+- 目前只支持 Linux。
 
 ## 安装
 
@@ -32,7 +33,7 @@ bash install.sh
 
 编译需要约 2 GB 磁盘空间。可用内存不足 1.5 GB 时，脚本会临时增加 2 GB 交换空间，也要占用磁盘。自动安装编译工具只支持 Debian、Ubuntu 等使用 apt 的系统，其他系统请先装好 `gcc`、libc 头文件和 `curl`。
 
-服务端需要 `nft`，脚本可以代为安装，安装后会保留。云服务器还要在安全组里放行入站 ICMP。
+服务端需要 `nft`，脚本可以代为安装，安装后会保留。云服务器还要在安全组里放行入站 ICMP，用 IPv6 连接时是 ICMPv6。
 
 ### 更新、管理和卸载
 
@@ -47,6 +48,10 @@ bash install.sh
 | `tun2icmp-ctl uninstall` | 卸载程序、服务、NAT 规则、配置和密钥，可以选择保留配置 |
 
 配置保存在 `/etc/tun2icmp/tun2icmp.conf`，手动修改后执行 `systemctl restart tun2icmp`。日志用 `journalctl -u tun2icmp` 查看。
+
+服务端同时应答 IPv4 和 IPv6 的 ping。想让某个客户端换一种方式连接，把它配置里的 `Endpoint` 改成服务端的另一个地址，再重启服务即可。
+
+服务端自己能用 IPv6 上网时，客户端也可以经隧道访问 IPv6 网站。从只支持 IPv4 的旧版本更新后，要在服务端执行一次 `tun2icmp-ctl config` 并重新添加客户端，隧道里才有 IPv6。
 
 ### 使用自己编译的程序
 
@@ -92,7 +97,7 @@ Address = 10.9.0.2/24
 
 [Peer]
 PublicKey = <服务端公钥>
-Endpoint = <服务端 IPv4 或域名>
+Endpoint = <服务端 IPv4、IPv6 或域名>
 AllowedIPs = 0.0.0.0/0
 ```
 
@@ -101,6 +106,10 @@ AllowedIPs = 0.0.0.0/0
 ```sh
 ./tun2icmp run -c server.conf
 ```
+
+服务端同时应答 IPv4 和 IPv6 的 ping，客户端连哪个由 `Endpoint` 决定。域名同时有两种地址时用 IPv4；想用 IPv6，就直接填 IPv6 地址。
+
+要在隧道里传 IPv6，给两端的 `Address` 各加一个 IPv6 地址（如 `10.9.0.2/24, fd09::2/64`），`AllowedIPs` 也加上对应的 IPv6 网段。
 
 要让客户端经服务端上网，还需在服务端打开转发和 NAT（把 `eth0` 换成实际网卡）：
 
@@ -114,7 +123,7 @@ nft 'table ip t2i { chain post { type nat hook postrouting priority srcnat; ip s
 | 位置 | 设置 | 默认 | 说明 |
 |---|---|---|---|
 | Interface | `Name` | `t2i0` | 网卡名 |
-| Interface | `MTU` | `1400` | 1500 字节的链路上最大 1436 |
+| Interface | `MTU` | `1400` | 1500 字节的链路上，用 IPv4 连接最大 1436，用 IPv6 最大 1416 |
 | Interface | `Mode` | `auto` | 仅客户端：`auto`、`loose` 或 `strict` |
 | Interface | `MaxWindow` | `1024` | 仅客户端：严格模式的在途请求上限，最大 2048 |
 | Peer | `PresharedKey` | 无 | 同 WireGuard |
@@ -134,7 +143,7 @@ nft 'table ip t2i { chain post { type nat hook postrouting priority srcnat; ip s
 - **严格模式**：一个请求只放行一个回复。每个请求就是服务端的一个下行额度，先到先用，5 秒过期。服务端在回复里报告剩余额度，客户端据此调整在途请求数。下行上限约为 `MaxWindow × 包长 / RTT`。
 - **自动模式**：先按严格模式工作，同时发探测请求让服务端回复三次。收到两个以上就切到宽松模式，之后每 30 秒复查一次。
 
-服务端运行期间会设置 `net.ipv4.icmp_echo_ignore_all=1`，普通 ping 由程序代答，退出时恢复。如果进程崩溃或被 `kill -9`，需要手动改回 0。
+服务端运行期间会设置 `net.ipv4.icmp_echo_ignore_all=1` 和 `net.ipv6.icmp.echo_ignore_all=1`，普通 ping 由程序代答，退出时恢复。如果进程崩溃或被 `kill -9`，需要手动改回 0。较老的内核没有后一个设置，这时服务端只提供 IPv4。
 
 ### 性能
 
@@ -172,12 +181,23 @@ nft 'table ip t2i { chain post { type nat hook postrouting priority srcnat; ip s
 | 严格，RTT 40 ms | 246 / 550 |
 | 同上，`MaxWindow = 2048` | 354 / 553 |
 
+IPv4 和 IPv6 连接的对比，在另一台较慢的单核虚拟机（Xeon Gold 6138）上用同样的方法测得，RTT 0 ms。宽松模式各测两次：
+
+| 场景 | 用 IPv4 连接 | 用 IPv6 连接 |
+|---|---|---|
+| 宽松，下行 | 472、507 | 513、460 |
+| 宽松，上行 | 458、451 | 400、407 |
+| 严格，下行 / 上行 | 311 / 499 | 312 / 466 |
+
+IPv6 还没有在公网上测过。
+
 ## 测试
 
 单元测试是 `cargo test`，只能在 Linux 上运行；交叉编译时用 `cargo zigbuild --tests`，再把产物拿到 Linux 上执行。`test/lab.sh` 在一台 Linux 上用网络命名空间搭出“客户端 — NAT — 服务端 — 外网”，其中 NAT 只放行 ICMP。它不改动主机自身的网络设置，流量也不出本机：
 
 ```sh
 TUN2ICMP=./tun2icmp bash test/lab.sh func a strict 40 1   # 严格 NAT，RTT 40 ms，单向丢包 1%
+OUTER=6 TUN2ICMP=./tun2icmp bash test/lab.sh func b loose   # 用 IPv6 连接服务端
 ```
 
 其他子命令见脚本开头。

@@ -12,7 +12,7 @@ mod netcfg;
 mod offload;
 mod tun;
 
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, io, mem, process, ptr};
@@ -24,6 +24,7 @@ use config::{Config, Key, Prefix};
 use engine::{Engine, Transport};
 use icmp::client::Client;
 use icmp::server::Server;
+use icmp::socket::Socket;
 use tun::Tun;
 
 /// The one in musl is slow, and every encrypted packet needs an allocation.
@@ -87,8 +88,13 @@ fn run(args: &[String]) -> Result<()> {
     let transport = if let Some(server) = server {
         Transport::Client(Client::new(server, cfg.mode, cfg.max_window)?)
     } else {
-        let s = Server::new()?;
-        _undo_ping = netcfg::silence_kernel_ping()?;
+        let v6 = netcfg::kernel_ping_setting(true).exists();
+        if !v6 {
+            info!("IPv6 is disabled or the kernel is too old for it, using IPv4 only");
+        }
+        let s = Server::new(v6)?;
+        let silence = |socket: &Socket| netcfg::silence_kernel_ping(socket.is_v6());
+        _undo_ping = s.sockets().iter().map(silence).collect::<Result<Vec<_>>>()?;
         Transport::Server(s)
     };
     let tun = Tun::create(&cfg.name, cfg.mtu.into())?;
@@ -123,12 +129,10 @@ fn block_signals() -> io::Result<libc::sigset_t> {
     }
 }
 
-/// Returns the IPv4 address of a host.
-fn resolve(host: &str) -> Result<Ipv4Addr> {
-    let mut addresses = (host, 0).to_socket_addrs().with_context(|| format!("cannot resolve {host}"))?;
-    let v4 = addresses.find_map(|a| match a.ip() {
-        IpAddr::V4(a) => Some(a),
-        IpAddr::V6(_) => None,
-    });
-    v4.with_context(|| format!("{host} has no IPv4 address"))
+/// Returns the address of a host. One with both kinds is contacted over IPv4,
+/// unless the configuration gives its IPv6 address.
+fn resolve(host: &str) -> Result<IpAddr> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addresses = (host, 0).to_socket_addrs().with_context(|| format!("cannot resolve {host}"))?;
+    addresses.map(|a| a.ip()).min_by_key(IpAddr::is_ipv6).with_context(|| format!("{host} has no address"))
 }

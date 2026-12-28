@@ -116,7 +116,14 @@ impl Engine {
             })
         };
         spawn("upload", Box::new(Self::upload))?;
-        spawn("download", Box::new(Self::download))?;
+        // A server has one socket for IPv4 and one for IPv6.
+        let sockets = match &self.transport {
+            Transport::Client(_) => 1,
+            Transport::Server(s) => s.sockets().len(),
+        };
+        for i in 0..sockets {
+            spawn("download", Box::new(move |e| e.download(i)))?;
+        }
         spawn("timer", Box::new(move |e| e.timer(stats)))?;
         Ok(())
     }
@@ -161,7 +168,7 @@ impl Engine {
         }
     }
 
-    fn download(&self) -> io::Result<()> {
+    fn download(&self, socket: usize) -> io::Result<()> {
         let mut rx = Receiver::new();
         let mut coalescer = Coalescer::default();
         let mut incoming = Vec::with_capacity(BATCH);
@@ -170,9 +177,9 @@ impl Engine {
         loop {
             let received = match &self.transport {
                 Transport::Client(c) => c.receive(&mut rx, |packet| incoming.push(Incoming { packet, session: None })),
-                Transport::Server(s) => {
-                    s.receive(&mut rx, |packet, from| incoming.push(Incoming { packet, session: Some(from.clone()) }))
-                }
+                Transport::Server(s) => s.receive(&s.sockets()[socket], &mut rx, |packet, from| {
+                    incoming.push(Incoming { packet, session: Some(from.clone()) });
+                }),
             };
             match received {
                 Ok(()) => failures = 0,

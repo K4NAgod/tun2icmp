@@ -3,13 +3,13 @@
 use std::cell::RefCell;
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
 use anyhow::{Context, Result};
 use gotatun_packet::{Packet, PacketBufPool};
-use libc::{c_int, c_void, iovec, mmsghdr, sockaddr_in};
+use libc::{c_int, c_void, iovec, mmsghdr, sockaddr_in, sockaddr_in6};
 
 use super::wire::{self, Echo, HEADER_LEN, Tunnel};
 
@@ -23,15 +23,18 @@ pub type Pool = PacketBufPool<BUF_SIZE>;
 
 pub struct Socket {
     fd: OwnedFd,
+    v6: bool,
     connected: bool,
 }
 
 /// An echo message to send.
 pub struct Message {
-    /// Destination and the source address to use. Ignored by a connected socket.
-    pub to: Ipv4Addr,
-    pub from: Ipv4Addr,
-    pub icmp_type: u8,
+    /// Destination, which a connected socket ignores, and the source address to use,
+    /// which the kernel picks if it is unspecified.
+    pub to: IpAddr,
+    pub from: IpAddr,
+    /// Whether it is a request and not a reply.
+    pub request: bool,
     pub id: u16,
     pub seq: u16,
     /// `None` sends an ordinary ping message.
@@ -40,34 +43,49 @@ pub struct Message {
 }
 
 impl Socket {
-    /// Opens a socket that receives only the given ICMP type, and only from `peer`
-    /// if there is one.
-    pub fn open(accept: u8, peer: Option<Ipv4Addr>) -> Result<Self> {
+    /// Opens a socket for either IPv4 or IPv6 that receives only echo requests or
+    /// only replies. With a `peer` over IPv4 it is connected, which saves the kernel
+    /// some work but fixes the source address. IPv6 addresses change too often.
+    pub fn open(v6: bool, requests: bool, peer: Option<IpAddr>) -> Result<Self> {
         // SAFETY: plain system calls. The descriptor is owned right away, and all
         // pointers are to live locals of the size that is passed along.
         unsafe {
-            let fd = libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_ICMP);
+            let (family, protocol) =
+                if v6 { (libc::AF_INET6, libc::IPPROTO_ICMPV6) } else { (libc::AF_INET, libc::IPPROTO_ICMP) };
+            let fd = libc::socket(family, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol);
             if fd < 0 {
                 return Err(io::Error::last_os_error())
                     .context("cannot open a raw ICMP socket, which needs root or CAP_NET_RAW");
             }
             let fd = OwnedFd::from_raw_fd(fd);
+            // Set bits are message types to block.
             const ICMP_FILTER: c_int = 1;
-            let blocked: u32 = !(1 << accept);
-            setsockopt(&fd, libc::SOL_RAW, ICMP_FILTER, &blocked).context("set ICMP filter")?;
+            let accept = usize::from(wire::echo_type(v6, requests));
+            let mut blocked = [u32::MAX; 8];
+            blocked[accept / 32] &= !(1 << (accept % 32));
+            if v6 {
+                setsockopt(&fd, libc::IPPROTO_ICMPV6, ICMP_FILTER, &blocked).context("set ICMP filter")?;
+                let on: c_int = 1;
+                setsockopt(&fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, &on).context("IPV6_RECVPKTINFO")?;
+            } else {
+                setsockopt(&fd, libc::SOL_RAW, ICMP_FILTER, &blocked[0]).context("set ICMP filter")?;
+            }
             // The FORCE variants ignore rmem_max but need CAP_NET_ADMIN, which
             // creating the TUN device needs as well. Smaller buffers still work.
             let _ = setsockopt(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &SOCKET_BUFFER);
             let _ = setsockopt(&fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &SOCKET_BUFFER);
-            if let Some(peer) = peer {
-                let addr = sockaddr(peer);
-                let len = size_of::<sockaddr_in>() as u32;
+            if let Some(peer) = peer.filter(IpAddr::is_ipv4) {
+                let (addr, len) = Address::new(peer);
                 if libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), len) < 0 {
                     return Err(io::Error::last_os_error()).context("no route to the server");
                 }
             }
-            Ok(Self { fd, connected: peer.is_some() })
+            Ok(Self { fd, v6, connected: peer.is_some_and(|p| p.is_ipv4()) })
         }
+    }
+
+    pub fn is_v6(&self) -> bool {
+        self.v6
     }
 
     /// Sends all messages, skipping any the kernel refuses, and returns the first
@@ -86,22 +104,23 @@ impl Socket {
         SCRATCH.with_borrow_mut(|scratch| {
             let Scratch { hdrs, iovs, icmp, addrs, controls } = &mut **scratch;
             for (i, m) in messages.iter().enumerate() {
-                let len = wire::put_header(&mut icmp[i], m.icmp_type, m.id, m.seq, m.tunnel, &m.payload);
+                let len = wire::put_header(&mut icmp[i], self.v6, m.request, m.id, m.seq, m.tunnel, &m.payload);
                 iovs[i][0] = iovec { iov_base: icmp[i].as_mut_ptr().cast(), iov_len: len };
                 iovs[i][1] = iovec { iov_base: m.payload.as_ptr().cast_mut().cast(), iov_len: m.payload.len() };
                 let h = &mut hdrs[i].msg_hdr;
                 h.msg_iov = iovs[i].as_mut_ptr();
                 h.msg_iovlen = 2;
-                if self.connected {
-                    (h.msg_name, h.msg_namelen) = (ptr::null_mut(), 0);
-                    (h.msg_control, h.msg_controllen) = (ptr::null_mut(), 0);
-                } else {
-                    addrs[i] = sockaddr(m.to);
+                (h.msg_name, h.msg_namelen) = (ptr::null_mut(), 0);
+                if !self.connected {
+                    (addrs[i], h.msg_namelen) = Address::new(m.to);
                     h.msg_name = (&raw mut addrs[i]).cast();
-                    h.msg_namelen = size_of::<sockaddr_in>() as u32;
-                    controls[i] = PktInfo::new(m.from);
+                }
+                (h.msg_control, h.msg_controllen) = (ptr::null_mut(), 0);
+                if !m.from.is_unspecified() {
+                    let len;
+                    (controls[i], len) = PktInfo::new(m.from);
                     h.msg_control = (&raw mut controls[i]).cast();
-                    h.msg_controllen = size_of::<PktInfo>() as _;
+                    h.msg_controllen = len as _;
                 }
             }
 
@@ -136,7 +155,7 @@ struct Scratch {
     hdrs: [mmsghdr; BATCH],
     iovs: [[iovec; 2]; BATCH],
     icmp: [[u8; HEADER_LEN]; BATCH],
-    addrs: [sockaddr_in; BATCH],
+    addrs: [Address; BATCH],
     controls: [PktInfo; BATCH],
 }
 
@@ -145,38 +164,84 @@ thread_local! {
     static SCRATCH: RefCell<Box<Scratch>> = RefCell::new(unsafe { Box::new_zeroed().assume_init() });
 }
 
-/// The source address for a reply, as a control message.
+/// A socket address of either family.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union Address {
+    v4: sockaddr_in,
+    v6: sockaddr_in6,
+}
+
+impl Address {
+    /// Returns the address and its length.
+    fn new(a: IpAddr) -> (Self, u32) {
+        // SAFETY: an all-zero value is valid for these C structs.
+        let mut s: Self = unsafe { zeroed() };
+        match a {
+            IpAddr::V4(a) => {
+                let mut v4: sockaddr_in = unsafe { zeroed() };
+                v4.sin_family = libc::AF_INET as _;
+                v4.sin_addr.s_addr = u32::from(a).to_be();
+                s.v4 = v4;
+                (s, size_of::<sockaddr_in>() as u32)
+            }
+            IpAddr::V6(a) => {
+                let mut v6: sockaddr_in6 = unsafe { zeroed() };
+                v6.sin6_family = libc::AF_INET6 as _;
+                v6.sin6_addr.s6_addr = a.octets();
+                s.v6 = v6;
+                (s, size_of::<sockaddr_in6>() as u32)
+            }
+        }
+    }
+}
+
+/// The local address of a message, as a control message.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PktInfo {
     header: libc::cmsghdr,
-    info: libc::in_pktinfo,
+    info: PktInfoData,
 }
 
-impl Default for PktInfo {
-    fn default() -> Self {
-        // SAFETY: an all-zero value is valid for this C struct.
-        unsafe { zeroed() }
-    }
+#[repr(C)]
+#[derive(Clone, Copy)]
+union PktInfoData {
+    v4: libc::in_pktinfo,
+    v6: libc::in6_pktinfo,
 }
 
 impl PktInfo {
-    fn new(from: Ipv4Addr) -> Self {
-        let mut p = Self::default();
-        p.header.cmsg_len = (size_of::<libc::cmsghdr>() + size_of::<libc::in_pktinfo>()) as _;
-        p.header.cmsg_level = libc::IPPROTO_IP;
-        p.header.cmsg_type = libc::IP_PKTINFO;
-        p.info.ipi_spec_dst.s_addr = u32::from(from).to_be();
-        p
+    /// Returns the control message that sets the source address, and its length.
+    fn new(from: IpAddr) -> (Self, usize) {
+        // SAFETY: an all-zero value is valid for these C structs.
+        let mut p: Self = unsafe { zeroed() };
+        let len = match from {
+            IpAddr::V4(a) => {
+                p.header.cmsg_level = libc::IPPROTO_IP;
+                p.header.cmsg_type = libc::IP_PKTINFO;
+                p.info.v4.ipi_spec_dst.s_addr = u32::from(a).to_be();
+                size_of::<libc::in_pktinfo>()
+            }
+            IpAddr::V6(a) => {
+                p.header.cmsg_level = libc::IPPROTO_IPV6;
+                p.header.cmsg_type = libc::IPV6_PKTINFO;
+                p.info.v6.ipi6_addr.s6_addr = a.octets();
+                size_of::<libc::in6_pktinfo>()
+            }
+        };
+        let len = size_of::<libc::cmsghdr>() + len;
+        p.header.cmsg_len = len as _;
+        (p, len.next_multiple_of(size_of::<usize>()))
     }
-}
 
-fn sockaddr(a: Ipv4Addr) -> sockaddr_in {
-    // SAFETY: an all-zero value is valid for this C struct.
-    let mut s: sockaddr_in = unsafe { zeroed() };
-    s.sin_family = libc::AF_INET as _;
-    s.sin_addr.s_addr = u32::from(a).to_be();
-    s
+    /// The address a received ICMPv6 message was sent to.
+    fn destination(&self) -> Option<Ipv6Addr> {
+        let h = &self.header;
+        (h.cmsg_level == libc::IPPROTO_IPV6 && h.cmsg_type == libc::IPV6_PKTINFO)
+            // SAFETY: the kernel has filled in the variant that belongs to the type.
+            .then(|| unsafe { self.info.v6.ipi6_addr.s6_addr }.into())
+    }
 }
 
 fn setsockopt<T>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Result<()> {
@@ -193,6 +258,9 @@ pub struct Receiver {
     bufs: Vec<Packet>,
     hdrs: Box<[mmsghdr; BATCH]>,
     iovs: Box<[iovec; BATCH]>,
+    /// Addresses of ICMPv6 messages. IPv4 packets come with their header.
+    addrs: Box<[Address; BATCH]>,
+    controls: Box<[PktInfo; BATCH]>,
 }
 
 impl Receiver {
@@ -200,21 +268,38 @@ impl Receiver {
         // One batch being read, one being processed.
         let pool = Pool::new(2 * BATCH);
         let bufs = (0..BATCH).map(|_| pool.get()).collect();
-        // SAFETY: an all-zero value is valid for these C structs.
-        let (hdrs, iovs) = unsafe { (Box::new_zeroed().assume_init(), Box::new_zeroed().assume_init()) };
-        Self { pool, bufs, hdrs, iovs }
+        // SAFETY: an all-zero value is valid for each of these C structs.
+        unsafe {
+            Self {
+                pool,
+                bufs,
+                hdrs: Box::new_zeroed().assume_init(),
+                iovs: Box::new_zeroed().assume_init(),
+                addrs: Box::new_zeroed().assume_init(),
+                controls: Box::new_zeroed().assume_init(),
+            }
+        }
     }
 
     /// Blocks until something arrives and passes on each valid echo message, in
-    /// order. The buffer holds the whole IP packet.
+    /// order. For IPv4 the buffer holds the whole IP packet.
     pub fn receive(&mut self, socket: &Socket, mut handle: impl FnMut(Echo, Packet)) -> io::Result<()> {
-        for ((h, iov), buf) in self.hdrs.iter_mut().zip(self.iovs.iter_mut()).zip(&mut self.bufs) {
+        for (i, buf) in self.bufs.iter_mut().enumerate() {
             let buf = buf.buf_mut();
-            *iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-            h.msg_hdr.msg_iov = iov;
-            h.msg_hdr.msg_iovlen = 1;
+            self.iovs[i] = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            let h = &mut self.hdrs[i].msg_hdr;
+            h.msg_iov = &raw mut self.iovs[i];
+            h.msg_iovlen = 1;
+            if socket.v6 {
+                h.msg_name = (&raw mut self.addrs[i]).cast();
+                h.msg_namelen = size_of::<Address>() as _;
+                h.msg_control = (&raw mut self.controls[i]).cast();
+                h.msg_controllen = size_of::<PktInfo>() as _;
+                self.controls[i].header.cmsg_type = 0; // not filled in yet
+            }
         }
-        // SAFETY: each header points to one iovec, which describes one buffer.
+        // SAFETY: each header points to one iovec, which describes one buffer, and to
+        // an address and a control message of the given sizes.
         let n = unsafe {
             libc::recvmmsg(
                 socket.fd.as_raw_fd(),
@@ -227,9 +312,16 @@ impl Receiver {
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        for (hdr, buf) in self.hdrs[..n as usize].iter().zip(&mut self.bufs) {
-            let len = hdr.msg_len as usize;
-            if let Some(echo) = wire::parse(&buf[..len]) {
+        for (i, buf) in self.bufs[..n as usize].iter_mut().enumerate() {
+            let len = self.hdrs[i].msg_len as usize;
+            let echo = if socket.v6 {
+                // SAFETY: the kernel has filled in an address of the socket's family.
+                let src = unsafe { self.addrs[i].v6.sin6_addr.s6_addr }.into();
+                self.controls[i].destination().and_then(|dst| wire::parse_v6(&buf[..len], src, dst))
+            } else {
+                wire::parse_v4(&buf[..len])
+            };
+            if let Some(echo) = echo {
                 let mut packet = std::mem::replace(buf, self.pool.get());
                 packet.truncate(len);
                 handle(echo, packet);

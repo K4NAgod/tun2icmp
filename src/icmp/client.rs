@@ -1,7 +1,7 @@
 //! The side that sends echo requests. It talks to exactly one server.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ const QUICK_PROBES: u32 = 5;
 
 pub struct Client {
     socket: Socket,
-    server: Ipv4Addr,
+    server: IpAddr,
     id: u16,
     start: Instant,
     strict: AtomicBool,
@@ -57,9 +57,9 @@ struct Probe {
 }
 
 impl Client {
-    pub fn new(server: Ipv4Addr, mode: Mode, max_window: usize) -> Result<Self> {
+    pub fn new(server: IpAddr, mode: Mode, max_window: usize) -> Result<Self> {
         Ok(Self {
-            socket: Socket::open(wire::ECHO_REPLY, Some(server))?,
+            socket: Socket::open(server.is_ipv6(), false, Some(server))?,
             server,
             id: random()?,
             start: Instant::now(),
@@ -70,7 +70,7 @@ impl Client {
         })
     }
 
-    pub fn server(&self) -> Ipv4Addr {
+    pub fn server(&self) -> IpAddr {
         self.server
     }
 
@@ -82,8 +82,8 @@ impl Client {
         let arg = if self.strict.load(Relaxed) { wire::FLAG_STRICT } else { 0 };
         Message {
             to: self.server,
-            from: Ipv4Addr::UNSPECIFIED,
-            icmp_type: wire::ECHO_REQUEST,
+            from: Ipv4Addr::UNSPECIFIED.into(),
+            request: true,
             id,
             seq,
             tunnel: Some(Tunnel { kind, arg }),
@@ -122,7 +122,7 @@ impl Client {
         let strict = self.strict.load(Relaxed);
         let mut spent = Vec::new();
         rx.receive(&self.socket, |echo, mut packet| {
-            if echo.icmp_type != wire::ECHO_REPLY || echo.src != self.server {
+            if echo.request || echo.src != self.server {
                 return;
             }
             let Some((tunnel, body)) = wire::split_tunnel(&packet[echo.body..]) else {
@@ -200,8 +200,8 @@ impl Client {
             }
         }
 
-        let mut body = [0; wire::PROBE_BODY_LEN];
-        let (nonce, _) = body.split_first_chunk_mut().unwrap();
+        let mut body = vec![0; wire::probe_body_len(self.server.is_ipv6())];
+        let nonce = body.first_chunk_mut().unwrap();
         getrandom::fill(nonce)?;
         p.nonce = Some(*nonce);
         p.replies = 0;

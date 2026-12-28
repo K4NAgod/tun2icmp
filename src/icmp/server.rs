@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,23 +22,24 @@ const BACKLOG: usize = 512;
 const BACKLOG_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct Server {
-    socket: Socket,
+    /// One for IPv4 and possibly one for IPv6.
+    sockets: Vec<Socket>,
     start: Instant,
     /// What the network lets us tell clients apart by is the address and the ID. A
     /// NAT may change either at any time; the peer then moves to a new session.
-    sessions: Mutex<HashMap<(Ipv4Addr, u16), Arc<Session>>>,
+    sessions: Mutex<HashMap<(IpAddr, u16), Arc<Session>>>,
 }
 
 /// One client as seen from the network.
 pub struct Session {
-    addr: Ipv4Addr,
+    addr: IpAddr,
     id: u16,
     state: Mutex<State>,
 }
 
 struct State {
     /// The address the client sends to. Replies must come from it.
-    local: Ipv4Addr,
+    local: IpAddr,
     strict: bool,
     last_seq: u16,
     last_seen: Duration,
@@ -103,7 +104,7 @@ impl Session {
         Message {
             to: self.addr,
             from: s.local,
-            icmp_type: wire::ECHO_REPLY,
+            request: false,
             id: self.id,
             seq,
             tunnel: Some(Tunnel { kind: wire::DATA_REPLY, arg: credits }),
@@ -126,31 +127,47 @@ impl State {
 }
 
 impl Server {
-    pub fn new() -> Result<Self> {
-        Ok(Self { socket: Socket::open(wire::ECHO_REQUEST, None)?, start: Instant::now(), sessions: Mutex::default() })
+    pub fn new(v6: bool) -> Result<Self> {
+        let mut sockets = vec![Socket::open(false, true, None)?];
+        if v6 {
+            sockets.push(Socket::open(true, true, None)?);
+        }
+        Ok(Self { sockets, start: Instant::now(), sessions: Mutex::default() })
+    }
+
+    /// The sockets, each of which needs its own thread to receive.
+    pub fn sockets(&self) -> &[Socket] {
+        &self.sockets
     }
 
     pub fn send(&self, session: &Session, packets: &mut Vec<Packet>) -> io::Result<()> {
         let mut out = Vec::with_capacity(packets.len());
         session.send(&mut out, packets, self.start.elapsed());
-        self.socket.send(&out)
+        // The session exists because of a request on the socket for its family.
+        self.sockets.iter().find(|s| s.is_v6() == session.addr.is_ipv6()).map_or(Ok(()), |s| s.send(&out))
     }
 
-    /// Blocks for requests and passes on the WireGuard messages in them.
-    pub fn receive(&self, rx: &mut Receiver, mut handle: impl FnMut(Packet, &Arc<Session>)) -> io::Result<()> {
+    /// Blocks for requests on one of the sockets and passes on the WireGuard
+    /// messages in them.
+    pub fn receive(
+        &self,
+        socket: &Socket,
+        rx: &mut Receiver,
+        mut handle: impl FnMut(Packet, &Arc<Session>),
+    ) -> io::Result<()> {
         let mut out = Vec::new();
         let mut waiting: Vec<Arc<Session>> = Vec::new();
         let mut last: Option<Arc<Session>> = None;
         let mut time = None;
-        rx.receive(&self.socket, |echo, mut packet| {
-            if echo.icmp_type != wire::ECHO_REQUEST {
+        rx.receive(socket, |echo, mut packet| {
+            if !echo.request {
                 return;
             }
             let now = *time.get_or_insert_with(|| self.start.elapsed());
             let answer = |tunnel, payload| Message {
                 to: echo.src,
                 from: echo.dst,
-                icmp_type: wire::ECHO_REPLY,
+                request: false,
                 id: echo.id,
                 seq: echo.seq,
                 tunnel,
@@ -162,7 +179,7 @@ impl Server {
                 return;
             };
             match tunnel.kind {
-                wire::PROBE if body.len() >= wire::PROBE_BODY_LEN => {
+                wire::PROBE if body.len() >= wire::probe_body_len(socket.is_v6()) => {
                     let nonce = &body[..wire::PROBE_NONCE_LEN];
                     let reply = Tunnel { kind: wire::PROBE_REPLY, arg: 0 };
                     for _ in 0..wire::PROBE_REPLIES {
@@ -191,7 +208,7 @@ impl Server {
         for session in waiting {
             session.flush(&mut out, self.start.elapsed());
         }
-        self.socket.send(&out)
+        socket.send(&out)
     }
 
     /// Finds or creates the session a request belongs to.

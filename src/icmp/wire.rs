@@ -1,11 +1,9 @@
 //! The ICMP and tunnel headers.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub const ECHO_REPLY: u8 = 0;
-pub const ECHO_REQUEST: u8 = 8;
-
-const IP_HEADER_LEN: usize = 20;
+const IPV4_HEADER_LEN: usize = 20;
+const IPV6_HEADER_LEN: usize = 40;
 pub const ICMP_HEADER_LEN: usize = 8;
 const TUNNEL_HEADER_LEN: usize = 4;
 pub const HEADER_LEN: usize = ICMP_HEADER_LEN + TUNNEL_HEADER_LEN;
@@ -33,15 +31,18 @@ pub const PROBE_REPLIES: usize = 3;
 pub const PROBE_NONCE_LEN: usize = 8;
 /// A probe must be at least as large as all the replies it triggers, so the
 /// server cannot be used to amplify traffic towards a spoofed address.
-pub const PROBE_BODY_LEN: usize =
-    PROBE_REPLIES * (IP_HEADER_LEN + HEADER_LEN + PROBE_NONCE_LEN) - IP_HEADER_LEN - HEADER_LEN;
+pub const fn probe_body_len(v6: bool) -> usize {
+    let headers = HEADER_LEN + if v6 { IPV6_HEADER_LEN } else { IPV4_HEADER_LEN };
+    PROBE_REPLIES * (headers + PROBE_NONCE_LEN) - headers
+}
 
 /// A received echo message. `body` is a range in the buffer it was read into.
 #[derive(Debug, PartialEq)]
 pub struct Echo {
-    pub src: Ipv4Addr,
-    pub dst: Ipv4Addr,
-    pub icmp_type: u8,
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// Whether it is a request and not a reply.
+    pub request: bool,
     pub id: u16,
     pub seq: u16,
     /// Start of the ICMP payload.
@@ -55,31 +56,53 @@ pub struct Tunnel {
     pub arg: u8,
 }
 
+/// The type field of an echo message.
+pub const fn echo_type(v6: bool, request: bool) -> u8 {
+    match (v6, request) {
+        (false, true) => 8,
+        (false, false) => 0,
+        (true, true) => 128,
+        (true, false) => 129,
+    }
+}
+
+/// Parses an ICMPv6 message. Raw sockets deliver it without the IP header, and only
+/// if the checksum is right.
+pub fn parse_v6(icmp: &[u8], src: Ipv6Addr, dst: Ipv6Addr) -> Option<Echo> {
+    parse_icmp(icmp, src.into(), dst.into(), 0)
+}
+
+fn parse_icmp(icmp: &[u8], src: IpAddr, dst: IpAddr, start: usize) -> Option<Echo> {
+    let h = icmp.first_chunk::<ICMP_HEADER_LEN>()?;
+    let request = [true, false].into_iter().find(|&r| h[..2] == [echo_type(src.is_ipv6(), r), 0])?;
+    Some(Echo {
+        src,
+        dst,
+        request,
+        id: u16::from_be_bytes([h[4], h[5]]),
+        seq: u16::from_be_bytes([h[6], h[7]]),
+        body: start + ICMP_HEADER_LEN,
+    })
+}
+
 /// Parses an IPv4 packet as raw sockets deliver it.
-pub fn parse(packet: &[u8]) -> Option<Echo> {
-    if packet.len() < IP_HEADER_LEN || packet[0] >> 4 != 4 {
+pub fn parse_v4(packet: &[u8]) -> Option<Echo> {
+    if packet.len() < IPV4_HEADER_LEN || packet[0] >> 4 != 4 {
         return None;
     }
     let ip_len = usize::from(packet[0] & 15) * 4;
-    if ip_len < IP_HEADER_LEN || packet.len() < ip_len + ICMP_HEADER_LEN {
+    if ip_len < IPV4_HEADER_LEN || packet.len() < ip_len + ICMP_HEADER_LEN {
         return None;
     }
     let icmp = &packet[ip_len..];
     // The checksum is not worth a pass over all data: a damaged WireGuard message
     // fails to decrypt, and a wrong sequence number costs no more than a credit.
     let is_data = matches!(split_tunnel(&icmp[ICMP_HEADER_LEN..]), Some((Tunnel { kind: DATA | DATA_REPLY, .. }, _)));
-    if icmp[1] != 0 || !is_data && fold(sum(icmp, 0)) != 0xffff {
+    if !is_data && fold(sum(icmp, 0)) != 0xffff {
         return None;
     }
     let addr = |at: usize| Ipv4Addr::from(<[u8; 4]>::try_from(&packet[at..at + 4]).unwrap());
-    Some(Echo {
-        src: addr(12),
-        dst: addr(16),
-        icmp_type: icmp[0],
-        id: u16::from_be_bytes([icmp[4], icmp[5]]),
-        seq: u16::from_be_bytes([icmp[6], icmp[7]]),
-        body: ip_len + ICMP_HEADER_LEN,
-    })
+    parse_icmp(icmp, addr(12).into(), addr(16).into(), ip_len)
 }
 
 /// Splits off the tunnel header. Returns `None` for ordinary pings.
@@ -91,16 +114,18 @@ pub fn split_tunnel(body: &[u8]) -> Option<(Tunnel, &[u8])> {
 }
 
 /// Fills in the headers of a message with the given payload and returns the
-/// number of bytes used. Without a tunnel header it is an ordinary ping.
+/// number of bytes used. Without a tunnel header it is an ordinary ping. The
+/// checksum of ICMPv6 is left to the kernel, which always computes it.
 pub fn put_header(
     h: &mut [u8; HEADER_LEN],
-    icmp_type: u8,
+    v6: bool,
+    request: bool,
     id: u16,
     seq: u16,
     tunnel: Option<Tunnel>,
     payload: &[u8],
 ) -> usize {
-    h[..4].copy_from_slice(&[icmp_type, 0, 0, 0]);
+    h[..4].copy_from_slice(&[echo_type(v6, request), 0, 0, 0]);
     h[4..6].copy_from_slice(&id.to_be_bytes());
     h[6..8].copy_from_slice(&seq.to_be_bytes());
     let len = if let Some(t) = tunnel {
@@ -109,8 +134,10 @@ pub fn put_header(
     } else {
         ICMP_HEADER_LEN
     };
-    let checksum = !fold(sum(payload, sum(&h[..len], 0)));
-    h[2..4].copy_from_slice(&checksum.to_be_bytes());
+    if !v6 {
+        let checksum = !fold(sum(payload, sum(&h[..len], 0)));
+        h[2..4].copy_from_slice(&checksum.to_be_bytes());
+    }
     len
 }
 
@@ -184,8 +211,8 @@ mod tests {
 
     fn ip_packet(tunnel: Option<Tunnel>, payload: &[u8]) -> Vec<u8> {
         let mut h = [0; HEADER_LEN];
-        let len = put_header(&mut h, ECHO_REQUEST, 0xabcd, 0x1234, tunnel, payload);
-        let mut p = vec![0; IP_HEADER_LEN];
+        let len = put_header(&mut h, false, true, 0xabcd, 0x1234, tunnel, payload);
+        let mut p = vec![0; IPV4_HEADER_LEN];
         p[0] = 0x45;
         p[12..20].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
         p.extend_from_slice(&h[..len]);
@@ -198,35 +225,57 @@ mod tests {
         let t = Tunnel { kind: POLL, arg: 7 };
         for payload in [&b""[..], b"odd", b"even"] {
             let mut p = ip_packet(Some(t), payload);
-            let echo = parse(&p).unwrap();
-            assert_eq!((echo.id, echo.seq, echo.icmp_type), (0xabcd, 0x1234, ECHO_REQUEST));
+            let echo = parse_v4(&p).unwrap();
+            assert_eq!((echo.id, echo.seq, echo.request), (0xabcd, 0x1234, true));
             assert_eq!(echo.src, Ipv4Addr::new(10, 0, 0, 1));
             assert_eq!(split_tunnel(&p[echo.body..]), Some((t, payload)));
             *p.last_mut().unwrap() ^= 1;
-            assert_eq!(parse(&p), None, "corrupted message accepted");
+            assert_eq!(parse_v4(&p), None, "corrupted message accepted");
         }
+    }
+
+    #[test]
+    fn round_trip_v6() {
+        let t = Tunnel { kind: DATA_REPLY, arg: 7 };
+        let mut p = vec![0; HEADER_LEN];
+        let len = put_header((&mut p[..]).try_into().unwrap(), true, false, 0xabcd, 0x1234, Some(t), b"odd");
+        assert_eq!((len, &p[..4]), (HEADER_LEN, &[129, 0, 0, 0][..]));
+        p.extend_from_slice(b"odd");
+        let (src, dst) = ("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap());
+        let echo = parse_v6(&p, src, dst).unwrap();
+        assert_eq!((echo.id, echo.seq, echo.request), (0xabcd, 0x1234, false));
+        assert_eq!((echo.src, echo.dst), (src.into(), dst.into()));
+        assert_eq!(split_tunnel(&p[echo.body..]), Some((t, &b"odd"[..])));
+        for (at, value) in [(0, 8), (0, 0), (0, 135), (1, 1)] {
+            let mut p = p.clone();
+            p[at] = value;
+            assert_eq!(parse_v6(&p, src, dst), None, "byte {at} = {value}");
+        }
+        assert_eq!(parse_v6(&p[..7], src, dst), None);
     }
 
     #[test]
     fn ordinary_ping() {
         for payload in [&b""[..], b"abc", b"abcdefghijklmnop"] {
             let p = ip_packet(None, payload);
-            assert_eq!(split_tunnel(&p[parse(&p).unwrap().body..]), None);
+            assert_eq!(split_tunnel(&p[parse_v4(&p).unwrap().body..]), None);
         }
     }
 
     #[test]
     fn malformed() {
-        assert_eq!(parse(&[]), None);
-        assert_eq!(parse(&[0x45; 27]), None);
-        assert_eq!(parse(&[0x4f; 40]), None);
-        assert_eq!(parse(&[0x60; 60]), None);
+        assert_eq!(parse_v4(&[]), None);
+        assert_eq!(parse_v4(&[0x45; 27]), None);
+        assert_eq!(parse_v4(&[0x4f; 40]), None);
+        assert_eq!(parse_v4(&[0x60; 60]), None);
     }
 
     #[test]
     fn probe_does_not_amplify() {
-        let request = IP_HEADER_LEN + HEADER_LEN + PROBE_BODY_LEN;
-        let replies = PROBE_REPLIES * (IP_HEADER_LEN + HEADER_LEN + PROBE_NONCE_LEN);
-        assert!(replies <= request);
+        for (v6, ip) in [(false, IPV4_HEADER_LEN), (true, IPV6_HEADER_LEN)] {
+            let request = ip + HEADER_LEN + probe_body_len(v6);
+            let replies = PROBE_REPLIES * (ip + HEADER_LEN + PROBE_NONCE_LEN);
+            assert!(replies <= request);
+        }
     }
 }
